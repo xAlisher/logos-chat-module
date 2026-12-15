@@ -918,7 +918,12 @@ pub(crate) fn send_message(convo_id: &str, content: &str) -> Result<(), CoreErro
     // isn't kept for a convo the user just removed).
     check_live(convo_id)?;
 
-    let message_id = with_client(|client| client.send_message(convo_id, content.as_bytes()))??;
+    let (sent, receipts) = crate::delivery::collect_receipts(|| {
+        with_client(|client| client.send_message(convo_id, content.as_bytes()))
+    });
+    let message_id = sent??;
+    // What delivery_module later says of these payloads is said of this message.
+    crate::delivery::with_sent(|s| s.record(receipts, convo_id, &message_id));
 
     // Size, never the text: this file is handed to whoever is diagnosing a run,
     // and the one thing a chat log must not leak is what was said.

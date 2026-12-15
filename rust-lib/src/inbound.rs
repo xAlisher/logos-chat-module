@@ -155,7 +155,11 @@ fn run_bridge(
                 tracing::warn!("inbound: messagePropagated payload missing or malformed");
                 return;
             };
-            report(outcomes.propagated(propagated.message_hash));
+            let settled = outcomes.propagated(propagated.message_hash);
+            if let Some(r) = &settled {
+                crate::delivery::with_sent(|s| s.take(&r.receipt));
+            }
+            report(settled);
         });
         drain(&mut failed, |evt| {
             let Some(failed) =
@@ -164,10 +168,18 @@ fn run_bridge(
                 tracing::warn!("inbound: messageError payload missing or malformed");
                 return;
             };
-            report(outcomes.failed(
+            let settled = outcomes.failed(
                 failed.message_hash,
                 format!("{}: {}", failed.kind, failed.error),
-            ));
+            );
+            if let Some(r) = &settled {
+                let named = crate::delivery::with_sent(|s| failed_message(s, r, &failed.kind));
+                if let Some((convo_id, message_id, reason)) = named {
+                    tracing::info!("a message in {convo_id} was not sent ({reason})");
+                    crate::emit_message_failed(&convo_id, &message_id, &reason);
+                }
+            }
+            report(settled);
         });
 
         forward_subscriptions(&subscribe_rx, &subscribes);
@@ -262,6 +274,33 @@ impl SeenMessages {
 /// outcomes for each, `messagePropagated` and then `messageError`. Outcomes never
 /// claimed, other modules' and the late failure of a propagated send, age out.
 const UNCLAIMED_OUTCOMES: usize = 2 * 50;
+
+/// The message a failed send carried, and delivery's word for why, as
+/// `message_failed` reports it: (convo_id, message_id, reason). None for a
+/// payload that carried no message the person wrote, such as a commit.
+fn failed_message(
+    sent: &mut crate::delivery::SentMessages,
+    report: &DeliveryReport,
+    kind: &str,
+) -> Option<(String, String, String)> {
+    let (convo_id, message_id) = sent.take(&report.receipt)?;
+    // delivery_module's kinds are CamelCase words (NotPropagated, NotStored);
+    // anything else crosses as plain "failed". Never the error text.
+    let word = !kind.is_empty() && kind.len() <= 32 && kind.chars().all(|c| c.is_ascii_alphanumeric());
+    let reason = if word {
+        let mut snake = String::new();
+        for (i, c) in kind.chars().enumerate() {
+            if c.is_ascii_uppercase() && i > 0 {
+                snake.push('_');
+            }
+            snake.push(c.to_ascii_lowercase());
+        }
+        snake
+    } else {
+        "failed".to_owned()
+    };
+    Some((convo_id, message_id, reason))
+}
 
 /// What delivery_module reported for a send.
 enum SendOutcome {
@@ -508,6 +547,38 @@ mod tests {
         assert!(outcomes
             .failed("0x0a".into(), "NotStored: no store confirmation".into())
             .is_none());
+    }
+
+    /// Regression: a send delivery_module failed was only logged, so the bubble
+    /// stayed "sent" for a message nobody received.
+    #[test]
+    fn a_failed_send_names_the_message_it_carried() {
+        let mut sent = crate::delivery::SentMessages::default();
+        sent.record(vec![receipt(1)], "convo-a", "msg-1");
+        let mut outcomes = SendOutcomes::default();
+        assert!(outcomes.accepted("0x0a".into(), receipt(1)).is_none());
+
+        let report = outcomes
+            .failed("0x0a".into(), "NotPropagated: Unable to send within the delivery window".into())
+            .unwrap();
+        assert_eq!(
+            failed_message(&mut sent, &report, "NotPropagated"),
+            Some(("convo-a".into(), "msg-1".into(), "not_propagated".into()))
+        );
+        // Reported once.
+        assert_eq!(failed_message(&mut sent, &report, "NotPropagated"), None);
+    }
+
+    /// Delivery's reason crosses as delivery's word only, never its text.
+    #[test]
+    fn a_failed_send_reason_is_a_delivery_code() {
+        let mut sent = crate::delivery::SentMessages::default();
+        sent.record(vec![receipt(2)], "c", "m");
+        let report = DeliveryReport { receipt: receipt(2), delivery_info: None };
+        assert_eq!(
+            failed_message(&mut sent, &report, "Some odd\nkind!"),
+            Some(("c".into(), "m".into(), "failed".into()))
+        );
     }
 
     #[test]

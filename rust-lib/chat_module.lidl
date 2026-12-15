@@ -264,6 +264,12 @@ module chat_module {
   ; Another member received a message this installation sent, so get_messages
   ; now reports it delivered. Raised once per message.
   event message_delivered(convo_id: tstr, message_id: tstr)
+  ; delivery_module gave up on a message this installation sent: it did not
+  ; reach the network. Raised at most once per message, after message_sent.
+  ; reason: delivery's word for it, snake_case ("not_propagated", or "failed"
+  ; for anything else). Delivery's own terms only; what to do about it is
+  ; delivery_module's to say (intent delivery.resolve_send_block).
+  event message_failed(convo_id: tstr, message_id: tstr, reason: tstr)
   ; A conversation was opened — by a call here, or by a peer's invite arriving.
   ; is_outgoing tells the two apart.
   ; kind: "direct" (1:1) or "group", matching the Conversation record's field.

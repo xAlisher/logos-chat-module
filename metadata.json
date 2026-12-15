@@ -8,15 +8,20 @@
   "interface": "cdylib",
   "category": "chat",
   "main": "chat_module_plugin",
-  "dependencies": [{ "name": "delivery_module", "version": ">=0.4.0" }],
+  "dependencies": [
+    {
+      "name": "delivery_module",
+      "version": ">=0.4.0"
+    }
+  ],
   "include": [],
   "capabilities": [],
-
   "codegen": {
     "lidl": "rust-lib/chat_module.lidl",
-    "rust": { "crate": "rust-lib" }
+    "rust": {
+      "crate": "rust-lib"
+    }
   },
-
   "nix": {
     "external_libraries": [],
     "packages": {
@@ -30,7 +35,11 @@
     "rust": {
       "toolchain": "1.95.0",
       "packages": {
-        "build": ["pkg-config", "perl", "protobuf"],
+        "build": [
+          "pkg-config",
+          "perl",
+          "protobuf"
+        ],
         "runtime": []
       }
     }

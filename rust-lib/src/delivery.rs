@@ -7,7 +7,8 @@
 //! with the ids of published payloads. `fetch_messages` looks payloads up by hash
 //! on the Store nodes delivery_module names, and hands what it finds to the bridge.
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -23,6 +24,74 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::delivery_module::MessageReceivedEvent;
+
+thread_local! {
+    /// The receipts `publish` hands out on this thread while [`collect_receipts`]
+    /// runs. The client publishes a send's payloads on the caller's thread,
+    /// under its own lock, before `send_message` returns.
+    static PUBLISHED: RefCell<Option<Vec<PublishReceipt>>> = const { RefCell::new(None) };
+}
+
+/// Run `send`, and return what it returned with the receipts of every payload
+/// it published.
+pub(crate) fn collect_receipts<T>(send: impl FnOnce() -> T) -> (T, Vec<PublishReceipt>) {
+    PUBLISHED.with(|p| *p.borrow_mut() = Some(Vec::new()));
+    let out = send();
+    let receipts = PUBLISHED.with(|p| p.borrow_mut().take()).unwrap_or_default();
+    (out, receipts)
+}
+
+fn note_published(receipt: &PublishReceipt) {
+    PUBLISHED.with(|p| {
+        if let Some(receipts) = p.borrow_mut().as_mut() {
+            receipts.push(receipt.clone());
+        }
+    });
+}
+
+/// The most messages [`SentMessages`] keeps an outcome open for. delivery_module
+/// settles a send within its delivery window; older entries age out.
+const SENT_MESSAGES: usize = 200;
+
+/// Which message each of this module's published payloads carried, so a send
+/// delivery_module fails can be reported against the message the person wrote.
+#[derive(Default)]
+pub(crate) struct SentMessages {
+    by_receipt: HashMap<PublishReceipt, (String, String)>,
+    order: VecDeque<PublishReceipt>,
+}
+
+impl SentMessages {
+    /// `message_id` in `convo_id` went out as the payloads under `receipts`.
+    pub(crate) fn record(&mut self, receipts: Vec<PublishReceipt>, convo_id: &str, message_id: &str) {
+        for receipt in receipts {
+            if self.order.len() == SENT_MESSAGES {
+                if let Some(old) = self.order.pop_front() {
+                    self.by_receipt.remove(&old);
+                }
+            }
+            self.by_receipt
+                .insert(receipt.clone(), (convo_id.to_owned(), message_id.to_owned()));
+            self.order.push_back(receipt);
+        }
+    }
+
+    /// The conversation and message a settled payload carried, forgotten once
+    /// asked for.
+    pub(crate) fn take(&mut self, receipt: &PublishReceipt) -> Option<(String, String)> {
+        let found = self.by_receipt.remove(receipt)?;
+        self.order.retain(|r| r != receipt);
+        Some(found)
+    }
+}
+
+/// The sends [`crate::actions::send_message`] recorded, for the inbound worker.
+pub(crate) static SENT: Mutex<Option<SentMessages>> = Mutex::new(None);
+
+pub(crate) fn with_sent<T>(f: impl FnOnce(&mut SentMessages) -> T) -> T {
+    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    f(sent.get_or_insert_with(SentMessages::default))
+}
 
 /// The single home for chat's content-topic scheme. Both the outbound topic
 /// ([`content_topic_for`]) and the inbound prefix filter (`inbound.rs`) derive
@@ -259,6 +328,7 @@ impl DeliveryService for SdkPublisher {
                 .to_be_bytes()
                 .to_vec(),
         );
+        note_published(&receipt);
         let accepted_tx = self.accepted_tx.clone();
         let reports_tx = self.reports_tx.clone();
         let sent = receipt.clone();
